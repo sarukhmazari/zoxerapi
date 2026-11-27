@@ -22,6 +22,21 @@ def sanitize_filename(name: str) -> str:
     clean = re.sub(r"\s+", " ", clean).strip()
     return clean[:80] if clean else "media"
 
+def find_cookies_path() -> Optional[str]:
+    """Find cookies.txt if available for YouTube authentication."""
+    candidates = [
+        os.environ.get("YOUTUBE_COOKIES_PATH"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.txt"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies", "cookies.txt"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cookies.txt"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "Zoxer Md", "cookies.txt"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "zoxerbot", "cookies.txt"),
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c) and os.path.getsize(c) > 20:
+            return os.path.abspath(c)
+    return None
+
 class MediaDownloader:
     def __init__(self, download_dir: str = DOWNLOADS_DIR):
         self.download_dir = download_dir
@@ -43,6 +58,11 @@ class MediaDownloader:
                 }
             }
         }
+        cookies = find_cookies_path()
+        if cookies:
+            logger.info(f"Using cookies from: {cookies}")
+            opts["cookiefile"] = cookies
+
         # Provide Deno or Node JS runtime to solve YouTube challenge scripts
         deno_paths = [
             os.path.expanduser("~/.deno/bin/deno"),
@@ -69,9 +89,19 @@ class MediaDownloader:
         return opts
 
     def _safe_download(self, opts: Dict[str, Any], url: str) -> None:
-        """Download without using account cookies to bypass provider access restrictions."""
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([url])
+        """Download with automatic fallback without cookies if session cookies fail."""
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+        except Exception as e:
+            if "cookiefile" in opts:
+                logger.warning(f"Download with cookies failed ({e}). Retrying without cookies...")
+                retry_opts = dict(opts)
+                retry_opts.pop("cookiefile", None)
+                with yt_dlp.YoutubeDL(retry_opts) as ydl:
+                    ydl.download([url])
+            else:
+                raise
 
     @staticmethod
     def _validate_direct_url(url: str) -> str:
@@ -172,8 +202,18 @@ class MediaDownloader:
         opts = self._get_base_opts()
         opts["extract_flat"] = "in_playlist"
 
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(target, download=False)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(target, download=False)
+        except Exception as e:
+            if "cookiefile" in opts:
+                logger.warning(f"Resolve with cookies failed ({e}). Retrying without cookies...")
+                retry_opts = dict(opts)
+                retry_opts.pop("cookiefile", None)
+                with yt_dlp.YoutubeDL(retry_opts) as ydl:
+                    info = ydl.extract_info(target, download=False)
+            else:
+                raise
 
         if not info:
             raise ValueError("No media found for the given query.")
@@ -286,9 +326,15 @@ class MediaDownloader:
         outtmpl = os.path.join(self.download_dir, f"{video_id}_{safe_title}.%(ext)s")
         opts = self._get_base_opts()
         opts.update({
-            "format": f"bestvideo[height<={max_height}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={max_height}]+bestaudio/best[height<={max_height}]",
+            "format": f"bestvideo[height<={max_height}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<={max_height}][ext=mp4]+bestaudio[ext=m4a]/best[height<={max_height}][ext=mp4]/best",
             "outtmpl": outtmpl,
             "merge_output_format": "mp4",
+            "postprocessors": [
+                {
+                    "key": "FFmpegVideoConvertor",
+                    "preferedformat": "mp4",
+                }
+            ],
             # 100MB max video limit for WhatsApp compatibility
             "max_filesize": 100 * 1024 * 1024,
         })
