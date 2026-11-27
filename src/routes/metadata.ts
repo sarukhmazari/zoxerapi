@@ -99,6 +99,26 @@ metadataRoute.post('/metadata', async (c) => {
       );
     }
 
+    if (errorMessage.includes('Instagram share link did not resolve')) {
+      return c.json(
+        createErrorResponse(
+          ErrorCodes.UNSUPPORTED_URL,
+          'Instagram share link did not resolve to a public Reel or Post.'
+        ),
+        422
+      );
+    }
+
+    if (errorMessage.includes('Official Meta oEmbed access is required')) {
+      return c.json(
+        createErrorResponse(
+          ErrorCodes.PROVIDER_ERROR,
+          'Instagram metadata requires configured official Meta oEmbed access.'
+        ),
+        503
+      );
+    }
+
     if (errorMessage.includes('not found') || errorMessage.includes('private')) {
       return c.json(
         createErrorResponse(
@@ -109,7 +129,11 @@ metadataRoute.post('/metadata', async (c) => {
       );
     }
 
-    if (errorMessage.includes('aborted') || errorMessage.includes('timeout')) {
+    if (
+      errorMessage.includes('aborted') ||
+      errorMessage.includes('timeout') ||
+      errorMessage.includes('timed out')
+    ) {
       return c.json(
         createErrorResponse(
           ErrorCodes.PROVIDER_TIMEOUT,

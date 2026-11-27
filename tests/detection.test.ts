@@ -68,6 +68,13 @@ describe('Platform Detection', () => {
       expect(res.media_type_hint).toBe('reel');
     });
 
+    it('recognizes Instagram share links for bounded public-post resolution', () => {
+      const res = platformDetector.detect('https://www.instagram.com/share/EO2xttPZ');
+      expect(res.is_supported).toBe(true);
+      expect(res.platform).toBe('instagram');
+      expect(res.canonical_id).toBeNull();
+    });
+
     it('marks unsupported domains as valid URL but unsupported platform', () => {
       const res = platformDetector.detect('https://vimeo.com/12345678');
       expect(res.is_valid).toBe(true);

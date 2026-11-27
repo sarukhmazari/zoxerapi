@@ -136,6 +136,7 @@ export class YouTubeAdapter implements PlatformAdapter {
 
       // 2. Fallback to oEmbed API (try YouTube first, then noembed)
       let oembedData: { title?: string; author_name?: string; author_url?: string; thumbnail_url?: string } | null = null;
+      let providerError: Error | null = null;
       try {
         const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`;
         const res = await fetch(oembedUrl, {
@@ -144,8 +145,19 @@ export class YouTubeAdapter implements PlatformAdapter {
         });
         if (res.ok) {
           oembedData = await res.json();
+        } else {
+          providerError = new Error(
+            res.status === 404
+              ? 'YouTube video not found, removed, or unavailable.'
+              : `YouTube oEmbed provider error: HTTP ${res.status}`
+          );
         }
-      } catch (_) {}
+      } catch (error) {
+        if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
+          throw error;
+        }
+        providerError = error instanceof Error ? error : new Error(String(error));
+      }
 
       if (!oembedData) {
         try {
@@ -156,20 +168,33 @@ export class YouTubeAdapter implements PlatformAdapter {
           });
           if (nRes.ok) {
             oembedData = await nRes.json();
+          } else {
+            providerError = new Error(
+              nRes.status === 404
+                ? 'YouTube video not found, removed, or unavailable.'
+                : `YouTube metadata provider error: HTTP ${nRes.status}`
+            );
           }
-        } catch (_) {}
+        } catch (error) {
+          if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
+            throw error;
+          }
+          providerError = error instanceof Error ? error : new Error(String(error));
+        }
       }
 
-      const oembed = oembedData || {
-        title: 'YouTube Video',
-        author_name: 'YouTube Creator',
-        author_url: canonicalUrl,
-        thumbnail_url: videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : null,
-      };
+      if (!oembedData) {
+        throw providerError || new Error('YouTube metadata is unavailable.');
+      }
+
+      const oembed = oembedData;
+      if (!oembed.title?.trim()) {
+        throw new Error('YouTube metadata provider returned no usable title.');
+      }
 
       return {
         id: videoId,
-        title: oembed.title || 'YouTube Video',
+        title: oembed.title.trim(),
         description: null,
         thumbnail: oembed.thumbnail_url || (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : null),
         author: {
@@ -215,8 +240,14 @@ export class YouTubeAdapter implements PlatformAdapter {
 
     const resolved = await resolveYouTubeDownload(url, options.format, timeoutMs);
     if (resolved && resolved.download_url) {
+      const normalizeTitle = (value: string) =>
+        value.toLocaleLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      if (!resolved.title?.trim() || normalizeTitle(resolved.title) !== normalizeTitle(meta.title)) {
+        throw new Error('YouTube resolver returned media that does not match the requested video metadata.');
+      }
+
       return {
-        title: resolved.title || meta.title,
+        title: resolved.title,
         thumbnail: resolved.thumbnail || meta.thumbnail,
         author: resolved.author ? { name: resolved.author, url: null } : meta.author,
         duration: meta.duration,

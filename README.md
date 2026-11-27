@@ -391,25 +391,25 @@ Requests an authorized downloadable media reference.
 }
 ```
 
-*Note on direct video extraction:* When a platform's terms of service or access controls forbid automated binary downloading (e.g. YouTube video or TikTok encrypted streams), the API returns a structured `403 Forbidden` error with code `CAPABILITY_UNSUPPORTED` rather than returning broken URLs or fake data.
+*Note on direct media references:* Stream resolution depends on provider availability and access permissions. When a provider rejects a request or the requested media type is unavailable, the API returns a structured error instead of fabricating a download link.
+
+The Worker API does not perform audio processing; its `/api/slowed` and `format: "slowed"` requests return `501 CAPABILITY_UNSUPPORTED`. Use the Flask `/api/slowed` route, which performs the FFmpeg processing, when that service is deployed.
 
 ---
 
 ### 6. Job Status (`GET /api/v1/status/:jobId`)
-Retrieves the status of asynchronous queue processing if enabled.
+Asynchronous jobs are not currently implemented. Downloads complete synchronously, so this endpoint returns `501 CAPABILITY_UNSUPPORTED` for valid job IDs rather than reporting a fabricated completion.
 
-**Response (`200 OK`):**
+**Response (`501 Not Implemented`):**
 ```json
 {
-  "success": true,
+  "success": false,
   "platform": null,
-  "data": {
-    "job_id": "job-12345",
-    "status": "completed",
-    "processed_at": "2026-10-30T22:20:00.000Z",
-    "message": "Initial API operates in synchronous mode."
-  },
-  "error": null
+  "data": null,
+  "error": {
+    "code": "CAPABILITY_UNSUPPORTED",
+    "message": "This API processes downloads synchronously and does not create asynchronous jobs."
+  }
 }
 ```
 
@@ -454,7 +454,7 @@ Every response from Zoxer Media API strictly adheres to this consistent schema:
 | `RATE_LIMIT_EXCEEDED` | `429` | Client exceeded requests-per-minute threshold |
 | `UNSUPPORTED_URL` | `422` | Domain or URL pattern is not supported |
 | `PROVIDER_NOT_FOUND` | `404` | Media was deleted, does not exist, or account is private |
-| `CAPABILITY_UNSUPPORTED`| `403` | Feature restricted by platform terms or access controls |
+| `CAPABILITY_UNSUPPORTED`| `403`, `422`, or `501` | Download capability is restricted, unsupported for the requested format, or not implemented by this API |
 | `PROVIDER_TIMEOUT` | `504` | External upstream provider took longer than timeout |
 | `PROVIDER_ERROR` | `502` | Upstream provider returned an unrecoverable error |
 | `INTERNAL_ERROR` | `500` | Unexpected server error |

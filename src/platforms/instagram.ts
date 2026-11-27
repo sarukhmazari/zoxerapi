@@ -1,9 +1,26 @@
 import { PlatformAdapter, DownloadOptions } from './platform.interface';
 import { Env, MetadataResult, MediaInfo, DownloadResult, PlatformCapabilities, PlatformType } from '../types';
 import { resolveInstagramDownload } from '../utils/media-resolver';
+import { validateSafeUrl } from '../utils/url-validator';
 
 export class InstagramAdapter implements PlatformAdapter {
   readonly platform: PlatformType = 'instagram';
+
+  private isInstagramHost(hostname: string): boolean {
+    const host = hostname.toLowerCase();
+    return host === 'instagram.com' ||
+      host.endsWith('.instagram.com') ||
+      host === 'instagr.am';
+  }
+
+  private canonicalPostUrl(rawUrl: string): string | null {
+    const parsed = new URL(rawUrl);
+    if (!this.isInstagramHost(parsed.hostname)) return null;
+    const match = parsed.pathname.match(/\/(p|reel|reels|tv)\/([a-zA-Z0-9_-]+)/i);
+    return match
+      ? `https://www.instagram.com/${match[1].toLowerCase()}/${match[2]}/`
+      : null;
+  }
 
   detect(url: URL): boolean {
     const host = url.hostname.toLowerCase();
@@ -14,8 +31,7 @@ export class InstagramAdapter implements PlatformAdapter {
 
     if (!isInstagramHost) return false;
 
-    // Matches /p/:id, /reel/:id, /reels/:id, /tv/:id
-    return /\/(?:p|reel|reels|tv)\/[a-zA-Z0-9_-]+/i.test(url.pathname);
+    return /\/(?:p|reel|reels|tv|share)\/[a-zA-Z0-9_-]+/i.test(url.pathname);
   }
 
   extractShortcode(url: URL): string | null {
@@ -23,49 +39,106 @@ export class InstagramAdapter implements PlatformAdapter {
     return match ? match[1] : null;
   }
 
+  private async resolveShareUrl(rawUrl: string, signal: AbortSignal): Promise<string> {
+    let currentUrl = rawUrl;
+
+    for (let redirects = 0; redirects <= 5; redirects++) {
+      const response = await fetch(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal,
+        headers: { Accept: 'text/html' },
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (!location) {
+          throw new Error('Instagram share link returned a redirect without a target.');
+        }
+
+        const nextUrl = new URL(location, currentUrl);
+        const validation = validateSafeUrl(nextUrl.toString());
+        if (!validation.isValid || !validation.isSafe || !this.isInstagramHost(nextUrl.hostname)) {
+          throw new Error('Instagram share link redirected to an unsupported destination.');
+        }
+
+        const canonical = this.canonicalPostUrl(nextUrl.toString());
+        if (canonical) return canonical;
+        currentUrl = validation.normalizedUrl || nextUrl.toString();
+        continue;
+      }
+
+      if (!response.ok) {
+        throw new Error(`Instagram share link provider error: HTTP ${response.status}.`);
+      }
+
+      const finalUrl = response.url || currentUrl;
+      const finalCanonical = this.canonicalPostUrl(finalUrl);
+      if (finalCanonical) return finalCanonical;
+
+      const html = await response.text();
+      const tags = html.match(/<(?:link|meta)\b[^>]*>/gi) || [];
+      for (const tag of tags) {
+        const isCanonical = /rel=["']canonical["']/i.test(tag);
+        const isOgUrl = /property=["']og:url["']/i.test(tag);
+        if (!isCanonical && !isOgUrl) continue;
+
+        const candidate = tag.match(/(?:href|content)=["']([^"']+)["']/i)?.[1];
+        if (!candidate) continue;
+        const resolved = new URL(candidate, finalUrl);
+        const validation = validateSafeUrl(resolved.toString());
+        if (!validation.isValid || !validation.isSafe || !this.isInstagramHost(resolved.hostname)) {
+          continue;
+        }
+        const canonical = this.canonicalPostUrl(resolved.toString());
+        if (canonical) return canonical;
+      }
+
+      throw new Error('Instagram share link did not resolve to a public Reel or Post URL.');
+    }
+
+    throw new Error('Instagram share link redirected too many times.');
+  }
+
   getCapabilities(): PlatformCapabilities {
     return {
       metadata: true,
       direct_download: true,
-      requires_official_token: false,
+      requires_official_token: true,
     };
   }
 
   async getMetadata(rawUrl: string, env: Env): Promise<MetadataResult> {
-    const parsed = new URL(rawUrl);
-    const shortcode = this.extractShortcode(parsed);
-    const canonicalUrl = shortcode
-      ? `https://www.instagram.com/p/${shortcode}/`
-      : rawUrl;
-
+    const initialUrl = new URL(rawUrl);
     const timeoutMs = Number(env.REQUEST_TIMEOUT_MS) || 10000;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
+    let canonicalInput = rawUrl;
     try {
-      const accessToken = env.INSTAGRAM_ACCESS_TOKEN;
-
-      if (!accessToken) {
-        // Return structured detected metadata with clear indication that Meta token is needed for full content
-        return {
-          id: shortcode,
-          title: shortcode ? `Instagram Post (${shortcode})` : 'Instagram Media',
-          description:
-            'Full Instagram metadata retrieval requires an official Meta App Access Token configured in INSTAGRAM_ACCESS_TOKEN.',
-          thumbnail: null,
-          author: null,
-          duration: null,
-          canonical_url: canonicalUrl,
-          capabilities: this.getCapabilities(),
-          available_media: await this.getAvailableMedia(canonicalUrl, env),
-        };
+      if (/^\/share\//i.test(initialUrl.pathname)) {
+        canonicalInput = await this.resolveShareUrl(rawUrl, controller.signal);
       }
 
-      // Query official Meta oEmbed endpoint
-      const oembedUrl = `https://graph.facebook.com/v21.0/instagram_oembed?url=${encodeURIComponent(canonicalUrl)}&access_token=${accessToken}`;
+      const parsed = new URL(canonicalInput);
+      const shortcode = this.extractShortcode(parsed);
+      const canonicalUrl = this.canonicalPostUrl(canonicalInput) || canonicalInput;
+      if (!shortcode) {
+        throw new Error('Instagram URL does not identify a public Reel or Post.');
+      }
+
+      const accessToken = env.INSTAGRAM_ACCESS_TOKEN;
+      if (!accessToken) {
+        throw new Error('Official Meta oEmbed access is required for Instagram metadata.');
+      }
+
+      const oembedUrl = `https://graph.facebook.com/v21.0/instagram_oembed?url=${encodeURIComponent(canonicalUrl)}`;
       const res = await fetch(oembedUrl, {
         signal: controller.signal,
-        headers: { 'Accept': 'application/json' },
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
       });
 
       if (!res.ok) {
@@ -78,17 +151,21 @@ export class InstagramAdapter implements PlatformAdapter {
         throw new Error(`Instagram oEmbed provider error: HTTP ${res.status}`);
       }
 
-      const oembed = (await res.json()) as {
+      const oembed = await res.json() as {
         title?: string;
         author_name?: string;
         author_url?: string;
         thumbnail_url?: string;
       };
 
+      if (!oembed.title?.trim() && !oembed.author_name?.trim()) {
+        throw new Error('Instagram oEmbed returned no usable metadata.');
+      }
+
       return {
         id: shortcode,
-        title: oembed.title || `Instagram Post (${shortcode})`,
-        description: oembed.title || null,
+        title: oembed.title?.trim() || `Instagram post by ${oembed.author_name}`,
+        description: oembed.title?.trim() || null,
         thumbnail: oembed.thumbnail_url || null,
         author: {
           name: oembed.author_name || null,
@@ -127,7 +204,7 @@ export class InstagramAdapter implements PlatformAdapter {
     const meta = await this.getMetadata(url, env);
     const timeoutMs = Number(env.REQUEST_TIMEOUT_MS) || 15000;
 
-    const resolved = await resolveInstagramDownload(url, timeoutMs);
+    const resolved = await resolveInstagramDownload(meta.canonical_url, timeoutMs);
     if (resolved && resolved.download_url) {
       return {
         title: resolved.title || meta.title,
@@ -144,7 +221,7 @@ export class InstagramAdapter implements PlatformAdapter {
       };
     }
 
-    if (meta.thumbnail) {
+    if (options.format === 'image' && meta.thumbnail) {
       return {
         title: meta.title,
         thumbnail: meta.thumbnail,

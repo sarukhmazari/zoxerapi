@@ -85,6 +85,8 @@ export interface Env {
   REQUEST_TIMEOUT_MS?: string | number;
   YOUTUBE_API_KEY?: string;
   INSTAGRAM_ACCESS_TOKEN?: string;
+  SPOTIFY_CLIENT_ID?: string;
+  SPOTIFY_CLIENT_SECRET?: string;
   MEDIA_BUCKET?: R2Bucket;
   MEDIA_QUEUE?: Queue;
 }

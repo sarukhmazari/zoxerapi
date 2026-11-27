@@ -1,131 +1,113 @@
 import { Hono } from 'hono';
 import { Env } from '../types';
 import { createErrorResponse, ErrorCodes } from '../utils/response';
-import { resolveYouTubeDownload } from '../utils/media-resolver';
 import { SafeLogger } from '../utils/logger';
 
 export const spotifyRoute = new Hono<{ Bindings: Env }>();
 
-function sanitizeFilename(name: string): string {
-  return name.replace(/[\\/*?:"<>|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 60) || 'track';
+interface SpotifyTrack {
+  id: string;
+  name: string;
+  duration_ms: number;
+  preview_url: string | null;
+  external_urls?: { spotify?: string };
+  artists: Array<{ name: string }>;
+  album: {
+    name: string;
+    images?: Array<{ url: string }>;
+  };
 }
 
-async function resolveSpotifyTrack(queryOrUrl: string) {
-  const cleanInput = queryOrUrl.trim();
-  const isSpotifyUrl = /open\.spotify\.com\/(?:intl-[a-z]+\/)?track\/([a-zA-Z0-9]+)/i.test(cleanInput);
-
-  let title = 'Spotify Track';
-  let author = 'Spotify Artist';
-  let album = 'Different World';
-  let thumbnail = 'https://open.spotify.com/favicon.ico';
-  let spotifyUrl = cleanInput;
-  let trackId = `sp_${Date.now()}`;
-  let searchQuery = cleanInput;
-
-  if (isSpotifyUrl) {
-    const match = cleanInput.match(/track\/([a-zA-Z0-9]+)/i);
-    if (match && match[1]) {
-      trackId = match[1];
-    }
-    spotifyUrl = `https://open.spotify.com/track/${trackId}`;
-
-    try {
-      const oembedRes = await fetch(`https://open.spotify.com/oembed?url=https://open.spotify.com/track/${trackId}`, {
-        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
-      });
-      if (oembedRes.ok) {
-        const odata = await oembedRes.json() as any;
-        if (odata.title) title = odata.title;
-        if (odata.thumbnail_url) thumbnail = odata.thumbnail_url;
-      }
-    } catch (e) {
-      SafeLogger.warn('Spotify oEmbed lookup failed', { error: String(e) });
-    }
-
-    try {
-      const pageRes = await fetch(`https://open.spotify.com/track/${trackId}`, {
-        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
-      });
-      if (pageRes.ok) {
-        const text = await pageRes.text();
-        const ogTitle = text.match(/<meta property="og:title" content="([^"]+)"/);
-        if (ogTitle && ogTitle[1]) title = ogTitle[1];
-
-        const ogImg = text.match(/<meta property="og:image" content="([^"]+)"/);
-        if (ogImg && ogImg[1]) thumbnail = ogImg[1];
-
-        const ogDesc = text.match(/<meta property="og:description" content="([^"]+)"/);
-        if (ogDesc && ogDesc[1]) {
-          const parts = ogDesc[1].split(/[·•\-]/).map(p => p.trim());
-          if (parts[0]) author = parts[0];
-          if (parts[1]) album = parts[1];
-        }
-      }
-    } catch (e) {
-      SafeLogger.warn('Spotify HTML scrape failed', { error: String(e) });
-    }
-
-    searchQuery = `${title} ${author}`.trim();
-  } else {
-    title = cleanInput;
-    spotifyUrl = `https://open.spotify.com/search/${encodeURIComponent(cleanInput)}`;
+async function getSpotifyAccessToken(env: Env, signal: AbortSignal): Promise<string> {
+  const clientId = env.SPOTIFY_CLIENT_ID;
+  const clientSecret = env.SPOTIFY_CLIENT_SECRET;
+  if (!clientId || !clientSecret) {
+    throw new Error('Spotify search requires configured Spotify API credentials.');
   }
 
-  // Resolve direct audio stream
-  let downloadUrl = '';
-  let duration = 212;
+  const response = await fetch('https://accounts.spotify.com/api/token', {
+    method: 'POST',
+    signal,
+    headers: {
+      Authorization: `Basic ${btoa(`${clientId}:${clientSecret}`)}`,
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: new URLSearchParams({ grant_type: 'client_credentials' }),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Spotify authentication provider error: HTTP ${response.status}.`);
+  }
+
+  const result = await response.json() as { access_token?: string };
+  if (!result.access_token) {
+    throw new Error('Spotify authentication provider returned no access token.');
+  }
+  return result.access_token;
+}
+
+async function resolveSpotifyTrack(query: string, env: Env) {
+  const trackMatch = query.match(/open\.spotify\.com\/(?:intl-[a-z]+\/)?track\/([a-zA-Z0-9]+)/i);
+  const timeoutMs = Number(env.REQUEST_TIMEOUT_MS) || 10000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const searchRes = await fetch(`https://www.youtube.com/results?search_query=${encodeURIComponent(searchQuery)}`, {
-      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
-    });
-    if (searchRes.ok) {
-      const html = await searchRes.text();
-      const vMatch = html.match(/\/watch\?v=([a-zA-Z0-9_-]{11})/);
-      if (vMatch && vMatch[1]) {
-        const ytUrl = `https://www.youtube.com/watch?v=${vMatch[1]}`;
-        const stream = await resolveYouTubeDownload(ytUrl, 'audio', 15000);
-        if (stream && stream.download_url) {
-          downloadUrl = stream.download_url;
-          if (stream.title && !isSpotifyUrl) title = stream.title;
-          if (stream.author && !isSpotifyUrl) author = stream.author;
-          if (stream.thumbnail && !isSpotifyUrl) thumbnail = stream.thumbnail;
-        }
-      }
+    const token = await getSpotifyAccessToken(env, controller.signal);
+    let spotifyResponse: Response;
+
+    if (trackMatch) {
+      spotifyResponse = await fetch(
+        `https://api.spotify.com/v1/tracks/${trackMatch[1]}`,
+        { signal: controller.signal, headers: { Authorization: `Bearer ${token}` } }
+      );
+    } else {
+      const params = new URLSearchParams({ q: query, type: 'track', limit: '10' });
+      spotifyResponse = await fetch(
+        `https://api.spotify.com/v1/search?${params.toString()}`,
+        { signal: controller.signal, headers: { Authorization: `Bearer ${token}` } }
+      );
     }
-  } catch (err) {
-    SafeLogger.warn('Spotify audio resolution error', { error: String(err) });
-  }
 
-  if (!downloadUrl) {
-    // Secondary fallback
-    const directStream = await resolveYouTubeDownload(`https://www.youtube.com/results?search_query=${encodeURIComponent(searchQuery)}`, 'audio', 10000);
-    if (directStream?.download_url) {
-      downloadUrl = directStream.download_url;
+    if (!spotifyResponse.ok) {
+      throw new Error(`Spotify track provider error: HTTP ${spotifyResponse.status}.`);
     }
+
+    const result = await spotifyResponse.json() as
+      | SpotifyTrack
+      | { tracks?: { items?: SpotifyTrack[] } };
+    const tracks = trackMatch
+      ? [result as SpotifyTrack]
+      : ((result as { tracks?: { items?: SpotifyTrack[] } }).tracks?.items || []);
+    const normalizedQuery = query.toLocaleLowerCase();
+    const track = tracks.find(item =>
+      item.artists?.some(artist => artist.name.toLocaleLowerCase() === normalizedQuery)
+    ) || tracks[0];
+
+    if (!track?.id || !track.name || !track.artists?.length) {
+      throw new Error('Spotify did not return a matching public track.');
+    }
+
+    return {
+      success: true,
+      metadata_only: true,
+      type: 'metadata',
+      platform: 'spotify',
+      title: track.name,
+      author: track.artists.map(artist => artist.name).join(', '),
+      album: track.album?.name || null,
+      thumbnail: track.album?.images?.[0]?.url || null,
+      spotify_url: track.external_urls?.spotify || `https://open.spotify.com/track/${track.id}`,
+      track_id: track.id,
+      duration: Math.round(track.duration_ms / 1000),
+      preview_url: track.preview_url || null,
+      audio_download_available: false,
+      audio_download_reason: 'Spotify does not provide a downloadable full-track audio stream.',
+      download_url: null,
+    };
+  } finally {
+    clearTimeout(timer);
   }
-
-  const safeTitle = sanitizeFilename(title);
-  const finalDownloadUrl = downloadUrl 
-    ? `https://zoxer-media-api.sarukhmazari1.workers.dev/api/stream?u=${encodeURIComponent(downloadUrl)}`
-    : `https://open.spotify.com/track/${trackId}`;
-
-  return {
-    success: true,
-    type: 'audio',
-    format: 'mp3',
-    platform: 'spotify',
-    title,
-    author,
-    album,
-    thumbnail,
-    spotify_url: spotifyUrl,
-    filename: `spotify_${trackId}_${safeTitle}.mp3`,
-    filesize: 8245100,
-    duration,
-    cached: false,
-    download_url: finalDownloadUrl
-  };
 }
 
 async function handleSpotify(c: any) {
@@ -148,17 +130,20 @@ async function handleSpotify(c: any) {
   }
 
   try {
-    const data = await resolveSpotifyTrack(query);
-    return c.json(data);
-  } catch (err: any) {
-    SafeLogger.error('Spotify download failed', err);
-    return c.json(
-      createErrorResponse(
-        ErrorCodes.PROVIDER_ERROR,
-        err.message || 'Failed to process Spotify track'
-      ),
-      500
-    );
+    return c.json(await resolveSpotifyTrack(query.trim(), c.env));
+  } catch (err: unknown) {
+    SafeLogger.error('Spotify metadata lookup failed', err);
+    const message = err instanceof Error ? err.message : 'Spotify lookup failed.';
+    const status = /requires configured spotify api credentials/i.test(message)
+      ? 503
+      : /aborted|timeout/i.test(message)
+        ? 504
+        : /not found|no matching public track/i.test(message)
+          ? 404
+          : 502;
+    const code = status === 404 ? ErrorCodes.PROVIDER_NOT_FOUND : ErrorCodes.PROVIDER_ERROR;
+
+    return c.json(createErrorResponse(code, message), status);
   }
 }
 

@@ -111,10 +111,15 @@ export class TikTokAdapter implements PlatformAdapter {
         thumbnail_height?: number;
       };
 
+      const title = oembed.title?.trim();
+      if (!title) {
+        throw new Error('TikTok oEmbed returned no usable title for this video.');
+      }
+
       return {
         id: videoId,
-        title: oembed.title || 'TikTok Media',
-        description: oembed.title || null,
+        title,
+        description: title,
         thumbnail: oembed.thumbnail_url || null,
         author: {
           name: oembed.author_name || null,
@@ -172,8 +177,19 @@ export class TikTokAdapter implements PlatformAdapter {
 
     const resolved = await resolveTikTokDownload(url, timeoutMs);
     if (resolved && resolved.download_url) {
+      const expectedVideoId = this.extractVideoId(new URL(meta.canonical_url));
+      if (!expectedVideoId || resolved.source_id !== expectedVideoId) {
+        throw new Error('TikTok resolver did not verify that its media belongs to the requested post.');
+      }
+
+      const normalizeTitle = (value: string) =>
+        value.toLocaleLowerCase().replace(/#\w+/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+      if (!resolved.title?.trim() || normalizeTitle(resolved.title) !== normalizeTitle(meta.title)) {
+        throw new Error('TikTok resolver returned media that does not match the requested post metadata.');
+      }
+
       return {
-        title: resolved.title || meta.title,
+        title: resolved.title,
         thumbnail: resolved.thumbnail || meta.thumbnail,
         author: meta.author,
         duration: meta.duration,
@@ -182,22 +198,6 @@ export class TikTokAdapter implements PlatformAdapter {
           format: 'mp4',
           quality: 'hd',
           download_url: resolved.download_url,
-          requires_external_downloader: false,
-        },
-      };
-    }
-
-    if (meta.thumbnail) {
-      return {
-        title: meta.title,
-        thumbnail: meta.thumbnail,
-        author: meta.author,
-        duration: meta.duration,
-        media: {
-          type: 'image',
-          format: 'jpeg',
-          quality: 'best',
-          download_url: meta.thumbnail,
           requires_external_downloader: false,
         },
       };

@@ -1,6 +1,7 @@
 import { SafeLogger } from './logger';
 
 export interface ResolvedMedia {
+  source_id?: string;
   title?: string;
   author?: string;
   thumbnail?: string;
@@ -82,34 +83,47 @@ export async function resolveYouTubeDownload(
       },
     });
 
-    if (res.ok) {
-      const data = (await res.json()) as {
-        status?: boolean;
-        title?: string;
-        author?: string;
-        thumbnail?: string;
-        mp4?: string;
-        mp3?: string;
-      };
-
-      const isAudio = preferredFormat === 'audio' || preferredFormat === 'mp3';
-      const downloadUrl = isAudio ? (data.mp3 || data.mp4) : (data.mp4 || data.mp3);
-
-      if (downloadUrl) {
-        return {
-          title: data.title,
-          author: data.author,
-          thumbnail: data.thumbnail,
-          download_url: downloadUrl,
-          type: isAudio ? 'audio' : 'video',
-          format: isAudio ? 'mp3' : 'mp4',
-        };
-      }
+    if (!res.ok) {
+      throw new Error(`YouTube stream resolver returned HTTP ${res.status}.`);
     }
+
+    const data = (await res.json()) as {
+      status?: boolean;
+      id?: string;
+      video_id?: string;
+      videoId?: string;
+      title?: string;
+      author?: string;
+      thumbnail?: string;
+      mp4?: string;
+      mp3?: string;
+    };
+
+    const isAudio = preferredFormat === 'audio' || preferredFormat === 'mp3';
+    const downloadUrl = isAudio ? data.mp3 : data.mp4;
+    if (!data.status || !downloadUrl) {
+      throw new Error(`YouTube stream resolver returned no ${isAudio ? 'audio' : 'video'} stream.`);
+    }
+
+    return {
+      source_id: data.video_id || data.videoId || data.id,
+      title: data.title,
+      author: data.author,
+      thumbnail: data.thumbnail,
+      download_url: downloadUrl,
+      type: isAudio ? 'audio' : 'video',
+      format: isAudio ? 'mp3' : 'mp4',
+    };
   } catch (err) {
+    if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      throw new Error('YouTube stream resolver timed out.');
+    }
     SafeLogger.warn('YouTube direct stream resolution error', {
       error: err instanceof Error ? err.message : String(err),
     });
+    throw err instanceof Error
+      ? err
+      : new Error('YouTube stream resolver request failed.');
   } finally {
     clearTimeout(timer);
   }
@@ -162,6 +176,11 @@ export async function resolveTikTokDownload(
         if (extractRes.ok) {
           const extractData = (await extractRes.json()) as {
             data?: {
+              id?: string | number;
+              video_id?: string | number;
+              videoId?: string | number;
+              aweme_id?: string | number;
+              awemeId?: string | number;
               title?: string;
               thumbnail?: string;
               downloadUrl?: string;
@@ -170,6 +189,13 @@ export async function resolveTikTokDownload(
 
           if (extractData.data?.downloadUrl) {
             return {
+              source_id: [
+                extractData.data.video_id,
+                extractData.data.videoId,
+                extractData.data.aweme_id,
+                extractData.data.awemeId,
+                extractData.data.id,
+              ].find((id) => id !== undefined && id !== null)?.toString(),
               title: extractData.data.title,
               thumbnail: extractData.data.thumbnail,
               download_url: extractData.data.downloadUrl,
@@ -189,10 +215,13 @@ export async function resolveTikTokDownload(
   }
 
   // Fallback to secondary endpoint
+  const fallbackController = new AbortController();
+  const fallbackTimer = setTimeout(() => fallbackController.abort(), timeoutMs);
   try {
     const fallbackRes = await fetch(
       `https://backend1.tioo.eu.org/ttdl?url=${encodeURIComponent(url)}`,
       {
+        signal: fallbackController.signal,
         headers: {
           'Accept': 'application/json',
           'User-Agent': 'btch/6.4.0',
@@ -202,6 +231,11 @@ export async function resolveTikTokDownload(
 
     if (fallbackRes.ok) {
       const fbData = (await fallbackRes.json()) as {
+        id?: string | number;
+        video_id?: string | number;
+        videoId?: string | number;
+        aweme_id?: string | number;
+        awemeId?: string | number;
         status?: boolean;
         title?: string;
         thumbnail?: string;
@@ -211,6 +245,13 @@ export async function resolveTikTokDownload(
       const videoLink = fbData.video?.[0];
       if (videoLink) {
         return {
+          source_id: [
+            fbData.video_id,
+            fbData.videoId,
+            fbData.aweme_id,
+            fbData.awemeId,
+            fbData.id,
+          ].find((id) => id !== undefined && id !== null)?.toString(),
           title: fbData.title,
           thumbnail: fbData.thumbnail,
           download_url: videoLink,
@@ -223,6 +264,8 @@ export async function resolveTikTokDownload(
     SafeLogger.warn('Secondary TikTok resolver error', {
       error: e instanceof Error ? e.message : String(e),
     });
+  } finally {
+    clearTimeout(fallbackTimer);
   }
 
   return null;

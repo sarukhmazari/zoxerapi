@@ -5,7 +5,7 @@ import shutil
 import threading
 import subprocess
 from datetime import datetime
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from flask import Flask, request, jsonify, send_from_directory, render_template_string, Response
 from flask_cors import CORS
 from downloader import MediaDownloader, DOWNLOADS_DIR, sanitize_filename
@@ -44,6 +44,66 @@ def get_base_url():
     host = request.headers.get("X-Forwarded-Host", request.host)
     proto = request.headers.get("X-Forwarded-Proto", request.scheme)
     return f"{proto}://{host}"
+
+def get_request_value(*keys):
+    sources = [request.args]
+    if request.is_json:
+        body = request.get_json(silent=True)
+        if isinstance(body, dict):
+            sources.append(body)
+    sources.append(request.form)
+
+    for source in sources:
+        for key in keys:
+            value = source.get(key)
+            if value:
+                return value
+    return None
+
+def validate_media_query(query, label="q"):
+    if not isinstance(query, str) or not query.strip():
+        return jsonify({"success": False, "error": f"Field '{label}' must be a non-empty string."}), 400
+    if len(query) > 2048:
+        return jsonify({"success": False, "error": f"Field '{label}' exceeds 2048 characters."}), 400
+    return None
+
+def provider_error_response(error):
+    detail = str(error).lower()
+    if "ssrf_attempt_detected" in detail:
+        code = "SSRF_ATTEMPT_DETECTED"
+        message = "Private and internal network targets are not supported."
+        status = 400
+    elif "invalid_url" in detail:
+        code = "INVALID_URL"
+        message = "Only valid public HTTP and HTTPS media URLs are supported."
+        status = 400
+    elif "sign in to confirm" in detail or "not a bot" in detail or "bot challenge" in detail:
+        code = "PROVIDER_RESTRICTED"
+        message = "YouTube declined this automated server request. No media was downloaded."
+        status = 403
+    elif "timeout" in detail or "timed out" in detail or "aborted" in detail:
+        code = "PROVIDER_TIMEOUT"
+        message = "The external media provider timed out."
+        status = 504
+    elif "spotify search requires configured" in detail:
+        code = "PROVIDER_NOT_CONFIGURED"
+        message = "Spotify search requires configured official Spotify API credentials."
+        status = 503
+    elif "not found" in detail or "no matching public track" in detail:
+        code = "PROVIDER_NOT_FOUND"
+        message = "The requested public media was not found."
+        status = 404
+    else:
+        code = "PROVIDER_ERROR"
+        message = "The external media provider could not process this request."
+        status = 502
+
+    return jsonify({
+        "success": False,
+        "code": code,
+        "message": message,
+        "error": {"code": code, "message": message}
+    }), status
 
 def check_ffmpeg() -> bool:
     try:
@@ -477,6 +537,11 @@ INDEX_HTML = """<!DOCTYPE html>
             </div>
 
             <div class="code-box">
+                <span class="method method-get">GET</span><strong>/api/spotify?q={artist, track, or URL}</strong><br>
+                Returns official Spotify track metadata and playback link only; Spotify full-track audio is not downloadable through this API.
+            </div>
+
+            <div class="code-box">
                 <span class="method method-post">POST</span><strong>/api/v1/download</strong><br>
                 Payload: <code style="color: var(--accent);">{"url": "...", "format": "audio" | "video"}</code><br>
                 Direct drop-in compatibility for existing <code style="color: var(--primary);">fetchMediaFromApi()</code>.
@@ -503,7 +568,10 @@ INDEX_HTML = """<!DOCTYPE html>
                 const data = await res.json();
 
                 if (!data.success) {
-                    loader.innerHTML = `<span style="color:#f87171;">❌ Error: ${data.error || 'Failed to download media.'}</span>`;
+                    const errorMessage = typeof data.error === 'string'
+                        ? data.error
+                        : (data.error?.message || data.message || 'Failed to process media.');
+                    loader.textContent = `❌ Error: ${errorMessage}`;
                     return;
                 }
 
@@ -512,14 +580,23 @@ INDEX_HTML = """<!DOCTYPE html>
                 document.getElementById('resThumb').src = data.thumbnail || 'https://via.placeholder.com/150';
                 
                 const link = document.getElementById('resLink');
-                link.href = data.download_url;
-                link.download = data.filename || 'media';
-                link.innerText = `⬇️ Download ${type.toUpperCase()} (${(data.filesize / 1024 / 1024).toFixed(1)} MB)`;
+                if (type === 'spotify') {
+                    if (!data.metadata_only || !data.spotify_url) {
+                        throw new Error('Spotify metadata response is incomplete.');
+                    }
+                    link.href = data.spotify_url;
+                    link.removeAttribute('download');
+                    link.innerText = 'Open in Spotify';
+                } else {
+                    link.href = data.download_url;
+                    link.download = data.filename || 'media';
+                    link.innerText = `⬇️ Download ${type.toUpperCase()} (${(data.filesize / 1024 / 1024).toFixed(1)} MB)`;
+                }
 
                 loader.style.display = 'none';
                 content.style.display = 'block';
             } catch (err) {
-                loader.innerHTML = `<span style="color:#f87171;">❌ Request failed: ${err.message}</span>`;
+                loader.textContent = `❌ Request failed: ${err.message}`;
             }
         }
     </script>
@@ -563,15 +640,11 @@ def health():
 
 @app.route("/api/song", methods=["GET", "POST"])
 def get_song():
-    query = request.args.get("q") or request.args.get("query")
-    if not query and request.is_json:
-        data = request.get_json(silent=True) or {}
-        query = data.get("query") or data.get("q") or data.get("url")
-    if not query and request.form:
-        query = request.form.get("query") or request.form.get("q") or request.form.get("url")
-
-    if not query:
-        return jsonify({"success": False, "error": "Query parameter 'q' or 'query' is required."}), 400
+    query = get_request_value("q", "query", "url")
+    invalid_query = validate_media_query(query)
+    if invalid_query:
+        return invalid_query
+    query = query.strip()
 
     try:
         res = downloader.download_audio(query)
@@ -592,19 +665,15 @@ def get_song():
             "download_url": download_url
         })
     except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+        return provider_error_response(e)
 
 @app.route("/api/video", methods=["GET", "POST"])
 def get_video():
-    query = request.args.get("q") or request.args.get("query")
-    if not query and request.is_json:
-        data = request.get_json(silent=True) or {}
-        query = data.get("query") or data.get("q") or data.get("url")
-    if not query and request.form:
-        query = request.form.get("query") or request.form.get("q") or request.form.get("url")
-
-    if not query:
-        return jsonify({"success": False, "error": "Query parameter 'q' or 'query' is required."}), 400
+    query = get_request_value("q", "query", "url")
+    invalid_query = validate_media_query(query)
+    if invalid_query:
+        return invalid_query
+    query = query.strip()
 
     try:
         res = downloader.download_video(query)
@@ -625,54 +694,45 @@ def get_video():
             "download_url": download_url
         })
     except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+        return provider_error_response(e)
 
 @app.route("/api/spotify", methods=["GET", "POST"])
 def get_spotify():
-    query = request.args.get("q") or request.args.get("query") or request.args.get("url")
-    if not query and request.is_json:
-        data = request.get_json(silent=True) or {}
-        query = data.get("query") or data.get("q") or data.get("url")
-    if not query and request.form:
-        query = request.form.get("query") or request.form.get("q") or request.form.get("url")
-
-    if not query:
-        return jsonify({"success": False, "error": "Query or Spotify URL parameter 'q'/'url' is required."}), 400
+    query = get_request_value("q", "query", "url")
+    invalid_query = validate_media_query(query)
+    if invalid_query:
+        return invalid_query
+    query = query.strip()
 
     try:
-        res = downloader.download_spotify(query)
-        base = get_base_url()
-        download_url = f"{base}/api/download/{quote(res['filename'])}"
+        meta = downloader.resolve_spotify_meta(query)
         return jsonify({
             "success": True,
-            "type": "audio",
-            "format": "mp3",
+            "metadata_only": True,
+            "type": "metadata",
             "platform": "spotify",
-            "title": res["title"],
-            "author": res["author"],
-            "album": res.get("album", "Spotify Single"),
-            "duration": res.get("duration", 0),
-            "thumbnail": res.get("thumbnail"),
-            "spotify_url": res.get("spotify_url"),
-            "filename": res["filename"],
-            "filesize": res["filesize"],
-            "cached": res["cached"],
-            "download_url": download_url
+            "title": meta["title"],
+            "author": meta["author"],
+            "album": meta["album"],
+            "duration": meta["duration"],
+            "thumbnail": meta["thumbnail"],
+            "spotify_url": meta["spotify_url"],
+            "track_id": meta["id"],
+            "preview_url": meta["preview_url"],
+            "audio_download_available": False,
+            "audio_download_reason": "Spotify does not provide a downloadable full-track audio stream.",
+            "download_url": None
         })
     except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+        return provider_error_response(e)
 
 @app.route("/api/slowed", methods=["GET", "POST"])
 def get_slowed():
-    query = request.args.get("q") or request.args.get("query") or request.args.get("url")
-    if not query and request.is_json:
-        data = request.get_json(silent=True) or {}
-        query = data.get("query") or data.get("q") or data.get("url")
-    if not query and request.form:
-        query = request.form.get("query") or request.form.get("q") or request.form.get("url")
-
-    if not query:
-        return jsonify({"success": False, "error": "Query parameter 'q' or 'url' is required."}), 400
+    query = get_request_value("q", "query", "url")
+    invalid_query = validate_media_query(query)
+    if invalid_query:
+        return invalid_query
+    query = query.strip()
 
     try:
         res = downloader.download_slowed(query)
@@ -694,7 +754,7 @@ def get_slowed():
             "download_url": download_url
         })
     except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+        return provider_error_response(e)
 
 # ----------------- BACKWARD COMPATIBLE BOT ROUTE -----------------
 # Compatible with ZoxerBot fetchMediaFromApi(url, format)
@@ -702,20 +762,56 @@ def get_slowed():
 @app.route("/api/media", methods=["POST", "GET"])
 def v1_download():
     body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        body = {}
     url = body.get("url") or body.get("query") or request.args.get("url")
-    media_format = (body.get("format") or request.args.get("format") or "video").lower()
+    requested_format = body.get("format") or request.args.get("format") or "video"
 
-    if not url:
-        return jsonify({"success": False, "message": "Field 'url' is required."}), 400
+    if not isinstance(url, str) or not url.strip():
+        return jsonify({"success": False, "message": "Field 'url' must be a non-empty string."}), 400
+    if len(url) > 2048:
+        return jsonify({"success": False, "message": "Field 'url' exceeds 2048 characters."}), 400
+    if not isinstance(requested_format, str):
+        return jsonify({"success": False, "message": "Field 'format' must be a string."}), 400
+
+    media_format = requested_format.strip().lower()
+
+    if media_format in ["spotify", "sp"]:
+        return jsonify({
+            "success": False,
+            "code": "CAPABILITY_UNSUPPORTED",
+            "message": "Spotify does not provide a downloadable full-track audio stream. Use /api/spotify for metadata and playback.",
+            "error": {
+                "code": "CAPABILITY_UNSUPPORTED",
+                "message": "Spotify does not provide a downloadable full-track audio stream."
+            }
+        }), 422
+
+    if media_format in ["image", "jpg", "jpeg", "png"]:
+        return jsonify({
+            "success": False,
+            "code": "CAPABILITY_UNSUPPORTED",
+            "message": "The Flask downloader does not provide image downloads.",
+            "error": {
+                "code": "CAPABILITY_UNSUPPORTED",
+                "message": "The Flask downloader does not provide image downloads."
+            }
+        }), 422
+
+    if media_format not in ["slowed", "slow", "audio", "mp3", "song", "video", "mp4"]:
+        return jsonify({
+            "success": False,
+            "code": "INVALID_REQUEST",
+            "message": "Field 'format' must be audio, video, or slowed.",
+            "error": {
+                "code": "INVALID_REQUEST",
+                "message": "Field 'format' must be audio, video, or slowed."
+            }
+        }), 400
 
     try:
         platform = "youtube"
-        if media_format in ["spotify", "sp"]:
-            res = downloader.download_spotify(url)
-            media_type = "audio"
-            ext = "mp3"
-            platform = "spotify"
-        elif media_format in ["slowed", "slow"]:
+        if media_format in ["slowed", "slow"]:
             res = downloader.download_slowed(url)
             media_type = "audio"
             ext = "mp3"
@@ -750,22 +846,48 @@ def v1_download():
             }
         })
     except Exception as e:
-        return jsonify({
-            "success": False,
-            "message": str(e),
-            "error": {"message": str(e)}
-        }), 500
+        return provider_error_response(e)
 
 @app.route("/api/v1/metadata", methods=["POST", "GET"])
 def v1_metadata():
     url = request.args.get("url")
     if not url and request.is_json:
-        url = (request.get_json(silent=True) or {}).get("url")
+        body = request.get_json(silent=True)
+        if isinstance(body, dict):
+            url = body.get("url")
 
-    if not url:
-        return jsonify({"success": False, "message": "Field 'url' is required."}), 400
+    if not isinstance(url, str) or not url.strip():
+        return jsonify({"success": False, "message": "Field 'url' must be a non-empty string."}), 400
+    if len(url) > 2048:
+        return jsonify({"success": False, "message": "Field 'url' exceeds 2048 characters."}), 400
+    url = url.strip()
 
     try:
+        parsed_url = urlparse(url)
+        path_parts = parsed_url.path.strip("/").split("/")
+        if (
+            parsed_url.hostname
+            and parsed_url.hostname.lower() == "open.spotify.com"
+            and "track" in path_parts
+        ):
+            meta = downloader.resolve_spotify_meta(url)
+            return jsonify({
+                "success": True,
+                "platform": "spotify",
+                "metadata_only": True,
+                "audio_download_available": False,
+                "data": {
+                    "id": meta["id"],
+                    "title": meta["title"],
+                    "author": {"name": meta["author"]},
+                    "album": meta["album"],
+                    "duration": meta["duration"],
+                    "thumbnail": meta["thumbnail"],
+                    "url": meta["spotify_url"],
+                    "preview_url": meta["preview_url"],
+                }
+            })
+
         meta = downloader.search_or_resolve(url)
         return jsonify({
             "success": True,
@@ -778,7 +900,7 @@ def v1_metadata():
             }
         })
     except Exception as e:
-        return jsonify({"success": False, "message": str(e)}), 500
+        return provider_error_response(e)
 
 # ----------------- DIRECT MEDIA STREAMING -----------------
 @app.route("/api/download/<path:filename>")

@@ -68,28 +68,27 @@ Open your browser to:
 
 ---
 
-### 3. Download Spotify Track (`.spotify`)
+### 3. Spotify Metadata (`.spotify`)
 * **Endpoint:** `GET /api/spotify?q=<spotify_url_or_song_title>` (or `POST /api/spotify`)
 * **Examples:**
   - `http://127.0.0.1:5050/api/spotify?q=https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT`
   - `http://127.0.0.1:5050/api/spotify?q=faded%20alan%20walker`
-* **Features:** Official Spotify artist & album metadata, high-resolution Spotify album art (640x640), 320kbps MP3 audio, and local disk caching.
+* **Features:** Official Spotify track, artist, album, duration, and artwork metadata. Spotify does not provide full-track audio downloads through this API.
 * **Response:**
 ```json
 {
   "success": true,
-  "type": "audio",
-  "format": "mp3",
+  "metadata_only": true,
+  "type": "metadata",
   "platform": "spotify",
   "title": "Never Gonna Give You Up",
   "author": "Rick Astley",
   "album": "Whenever You Need Somebody",
   "thumbnail": "https://i.scdn.co/image/ab67616d0000b273baf89eb11ec7c657805d2da0",
   "spotify_url": "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
-  "filename": "spotify_4cOdK2wGLETKBW3PvgPWqT_Never_Gonna_Give_You_Up.mp3",
-  "filesize": 7820124,
-  "cached": false,
-  "download_url": "http://127.0.0.1:5050/api/download/spotify_4cOdK2wGLETKBW3PvgPWqT_Never_Gonna_Give_You_Up.mp3"
+  "audio_download_available": false,
+  "audio_download_reason": "Spotify does not provide a downloadable full-track audio stream.",
+  "download_url": null
 }
 ```
 
@@ -120,13 +119,14 @@ Open your browser to:
 ---
 
 ### 5. Drop-in Bot Route (`POST /api/v1/download`)
-100% compatible with existing `fetchMediaFromApi(url, format)`:
+Compatible with `fetchMediaFromApi(url, format)` for audio, video, and slowed audio:
 * **Headers:** `Content-Type: application/json`
 * **Body Formats:**
   - Standard audio: `{"url": "...", "format": "audio"}`
-  - Spotify audio: `{"url": "...", "format": "spotify"}`
+  - Spotify full-track audio is unsupported and returns `422`; use `/api/spotify` for metadata.
   - Slowed + Reverb: `{"url": "...", "format": "slowed"}`
   - Video MP4: `{"url": "...", "format": "video"}`
+  - Image and unknown formats are not supported by this endpoint.
 * **Body:**
 ```json
 {

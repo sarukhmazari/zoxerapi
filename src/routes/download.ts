@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { Env, PlatformType } from '../types';
+import { Env } from '../types';
 import { downloadRequestSchema } from '../schemas/request.schema';
 import { mediaService } from '../services/media.service';
 import { createSuccessResponse, createErrorResponse, ErrorCodes } from '../utils/response';
@@ -36,104 +36,31 @@ downloadRoute.post('/download', async (c) => {
 
   const { url, format, quality } = parseResult.data;
 
-  // Dedicated handlers for spotify and slowed audio
+  // Spotify exposes playback and metadata, not full-track downloads.
   if (format === 'spotify' || format === 'sp') {
-    try {
-      const spData = await (await import('./spotify')).spotifyRoute;
-      // Use internal resolver directly
-      const cleanInput = url.trim();
-      const match = cleanInput.match(/track\/([a-zA-Z0-9]+)/i);
-      const trackId = match ? match[1] : `sp_${Date.now()}`;
-      
-      let title = cleanInput;
-      let author = 'Spotify Artist';
-      let thumbnail = 'https://open.spotify.com/favicon.ico';
-      let downloadUrl = '';
-
-      try {
-        const oembedRes = await fetch(`https://open.spotify.com/oembed?url=https://open.spotify.com/track/${trackId}`);
-        if (oembedRes.ok) {
-          const od = await oembedRes.json() as any;
-          if (od.title) title = od.title;
-          if (od.thumbnail_url) thumbnail = od.thumbnail_url;
-        }
-      } catch (_) {}
-
-      const sRes = await fetch(`https://www.youtube.com/results?search_query=${encodeURIComponent(title + ' ' + author)}`);
-      if (sRes.ok) {
-        const h = await sRes.text();
-        const vm = h.match(/\/watch\?v=([a-zA-Z0-9_-]{11})/);
-        if (vm && vm[1]) {
-          const st = await (await import('../utils/media-resolver')).resolveYouTubeDownload(`https://www.youtube.com/watch?v=${vm[1]}`, 'audio');
-          if (st?.download_url) {
-            downloadUrl = st.download_url;
-            if (st.title && !match) title = st.title;
-            if (st.thumbnail && !match) thumbnail = st.thumbnail;
-          }
-        }
-      }
-
-      return c.json(createSuccessResponse({
-        title,
-        thumbnail,
-        author: { name: author },
-        duration: 212,
-        media: {
-          download_url: downloadUrl || url,
-          type: 'audio',
-          format: 'mp3',
-          quality: 'best'
-        }
-      }, 'spotify' as any));
-    } catch (spErr: any) {
-      SafeLogger.error('Spotify format download error', spErr);
-    }
+    return c.json(
+      createErrorResponse(
+        ErrorCodes.CAPABILITY_UNSUPPORTED,
+        'Spotify does not provide a downloadable full-track audio stream. Use /api/spotify for track metadata and playback.'
+      ),
+      422
+    );
   }
 
   if (format === 'slowed' || format === 'slow') {
-    try {
-      const cleanInput = url.trim();
-      let title = `${cleanInput} (Slowed + Reverb)`;
-      let author = 'Artist';
-      let thumbnail = 'https://i.ytimg.com/vi/34Na4j8AVgA/maxresdefault.jpg';
-      let downloadUrl = '';
-
-      const sRes = await fetch(`https://www.youtube.com/results?search_query=${encodeURIComponent(cleanInput + ' slowed reverb')}`);
-      if (sRes.ok) {
-        const h = await sRes.text();
-        const vm = h.match(/\/watch\?v=([a-zA-Z0-9_-]{11})/);
-        if (vm && vm[1]) {
-          const st = await (await import('../utils/media-resolver')).resolveYouTubeDownload(`https://www.youtube.com/watch?v=${vm[1]}`, 'audio');
-          if (st?.download_url) {
-            downloadUrl = st.download_url;
-            if (st.title) title = st.title;
-            if (st.author) author = st.author;
-            if (st.thumbnail) thumbnail = st.thumbnail;
-          }
-        }
-      }
-
-      return c.json(createSuccessResponse({
-        title,
-        thumbnail,
-        author: { name: author },
-        duration: 260,
-        media: {
-          download_url: downloadUrl || url,
-          type: 'audio',
-          format: 'mp3',
-          quality: 'best'
-        }
-      }, 'youtube' as any));
-    } catch (slowErr: any) {
-      SafeLogger.error('Slowed format download error', slowErr);
-    }
+    return c.json(
+      createErrorResponse(
+        ErrorCodes.CAPABILITY_UNSUPPORTED,
+        'The Worker API cannot apply audio effects. Use the Flask /api/slowed endpoint for actual slowed + reverb processing.'
+      ),
+      501
+    );
   }
 
   try {
     const { result, platform } = await mediaService.processDownload(
       url,
-      { format: format as any, quality },
+      { format, quality },
       c.env
     );
 
@@ -146,7 +73,7 @@ downloadRoute.post('/download', async (c) => {
           duration: result.duration,
           media: result.media,
         },
-        platform as PlatformType
+        platform
       )
     );
   } catch (err: unknown) {
@@ -198,6 +125,20 @@ downloadRoute.post('/download', async (c) => {
       );
     }
 
+    if (
+      errorMessage.includes('timeout') ||
+      errorMessage.includes('timed out') ||
+      errorMessage.includes('aborted')
+    ) {
+      return c.json(
+        createErrorResponse(
+          ErrorCodes.PROVIDER_TIMEOUT,
+          'The external media provider timed out.'
+        ),
+        504
+      );
+    }
+
     return c.json(
       createErrorResponse(
         ErrorCodes.PROVIDER_ERROR,
@@ -225,13 +166,11 @@ downloadRoute.get('/status/:jobId', (c) => {
     );
   }
 
-  // Initial API is stateless; returns current state or indicates direct synchronous completion
   return c.json(
-    createSuccessResponse({
-      job_id: jobId,
-      status: 'completed',
-      processed_at: new Date().toISOString(),
-      message: 'Initial API operates in synchronous mode. Asynchronous queue worker is idle.',
-    })
+    createErrorResponse(
+      ErrorCodes.CAPABILITY_UNSUPPORTED,
+      'This API processes downloads synchronously and does not create asynchronous jobs.'
+    ),
+    501
   );
 });
